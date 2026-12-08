@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 from yolink_test_helpers import make_coordinator, make_device, make_device_id
 
 from custom_components.yolocal import coordinator as coordinator_module
@@ -416,6 +417,94 @@ def test_persistent_busy_is_reported_without_marking_offline(monkeypatch) -> Non
         raise ApiError("020104", "Device is busy, try again later.", "Thermostat.setState")
 
     coordinator._client = SimpleNamespace(set_state=set_state)
-    with pytest.raises(ApiError):
+    with pytest.raises(HomeAssistantError, match="Device is busy"):
         asyncio.run(entity.async_set_temperature(temperature=21))
     assert coordinator.get_state(device.device_id)["online"] is True
+
+
+def _gated_client(coordinator, read_back: dict[str, object]):
+    """Record setState calls; each one waits until the test releases it."""
+    sent: list[dict[str, object]] = []
+    in_flight = 0
+    peak = 0
+    gate = asyncio.Event()
+
+    async def set_state(_device: Device, params: dict[str, object]):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        sent.append(params)
+        await gate.wait()
+        in_flight -= 1
+        return {}
+
+    async def get_state(_device: Device):
+        return read_back
+
+    coordinator._client = SimpleNamespace(set_state=set_state, get_state=get_state)
+    return sent, gate, lambda: peak
+
+
+def test_rapid_setpoints_send_one_at_a_time_and_only_the_newest() -> None:
+    """Clicking the setpoint up three times sends the first and the last only."""
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    sent, gate, peak = _gated_client(coordinator, _thermostat_state(mode="heat"))
+
+    async def click_three_times() -> None:
+        tasks = [
+            asyncio.create_task(entity.async_set_temperature(temperature=value))
+            for value in (20.5, 21.0, 21.5)
+        ]
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate.set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(click_three_times())
+
+    assert sent == [{"lowTemp": 20.5}, {"lowTemp": 21.5}]
+    assert peak() == 1
+
+
+def test_queued_mode_and_fan_changes_are_all_sent_in_order() -> None:
+    """Only setpoints are coalesced; other changes each still go out."""
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    sent, gate, peak = _gated_client(coordinator, _thermostat_state(mode="heat"))
+
+    async def change_quickly() -> None:
+        tasks = [
+            asyncio.create_task(entity.async_set_hvac_mode("cool")),
+            asyncio.create_task(entity.async_set_fan_mode("on")),
+            asyncio.create_task(entity.async_set_temperature(temperature=24)),
+        ]
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate.set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(change_quickly())
+
+    assert sent == [{"mode": "cool"}, {"fan": "on"}, {"lowTemp": 24.0}]
+    assert peak() == 1
+
+
+def test_unreachable_command_is_reported_as_a_readable_error(monkeypatch) -> None:
+    """The traceback seen from rapid clicks becomes a Home Assistant error."""
+    from custom_components.yolocal.api.client import ApiError
+
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", _no_sleep)
+
+    async def set_state(_device: Device, params: dict[str, object]):
+        raise ApiError("000201", "Cannot connect to the device", "Thermostat.setState")
+
+    coordinator._client = SimpleNamespace(set_state=set_state)
+    with pytest.raises(HomeAssistantError, match="Cannot connect to the device"):
+        asyncio.run(entity.async_set_temperature(temperature=21))
+
+
+async def _no_sleep(_delay: float) -> None:
+    return None

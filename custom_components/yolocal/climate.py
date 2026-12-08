@@ -9,8 +9,10 @@ setpoint.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, ClassVar
 
+import aiohttp
 from homeassistant.components.climate import (
     ATTR_TARGET_TEMP_HIGH,
     ATTR_TARGET_TEMP_LOW,
@@ -26,8 +28,10 @@ from homeassistant.components.climate import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import ApiError
 from .const import THERMOSTAT_DEVICE_TYPES
 from .coordinator import YoLocalCoordinator
 from .entity import YoLocalEntity, async_setup_device_entities
@@ -103,6 +107,51 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
     _attr_min_temp = 5
     _attr_max_temp = 35
     _enable_turn_on_off_backwards_compatibility = False
+
+    def __init__(self, coordinator: YoLocalCoordinator, device) -> None:
+        """Initialize the thermostat with a per-device command queue."""
+        super().__init__(coordinator, device)
+        # The thermostat answers a command sent while it is applying another
+        # with 000201 or 020104, so commands go out one at a time.
+        self._command_lock = asyncio.Lock()
+        self._setpoint_request = 0
+
+    async def _async_send(
+        self,
+        params: dict[str, Any],
+        *,
+        method: str | None = None,
+        setpoint: bool = False,
+    ) -> None:
+        """Send one command at a time, dropping setpoints already superseded.
+
+        Clicking a setpoint up several times queues one request per click; only
+        the newest still waiting is worth sending.
+        """
+        if setpoint:
+            self._setpoint_request += 1
+            request = self._setpoint_request
+        async with self._command_lock:
+            if setpoint and request != self._setpoint_request:
+                return
+            try:
+                if method is None:
+                    await self.coordinator.async_send_command(
+                        self._device.device_id, params
+                    )
+                else:
+                    await self.coordinator.async_call_method(
+                        self._device.device_id, method, params
+                    )
+            except ApiError as err:
+                raise HomeAssistantError(
+                    f"{self._device.name} did not accept the change: {err.desc} "
+                    f"({err.code})"
+                ) from err
+            except (TimeoutError, aiohttp.ClientConnectionError) as err:
+                raise HomeAssistantError(
+                    f"Could not reach the YoLink hub to change {self._device.name}"
+                ) from err
 
     @property
     def target_temperature_step(self) -> float:
@@ -206,9 +255,7 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         value = HVAC_MODE_TO_YOLINK.get(hvac_mode)
         if value is None:
             raise ValueError(f"Unsupported HVAC mode: {hvac_mode}")
-        await self.coordinator.async_send_command(
-            self._device.device_id, {"mode": value}
-        )
+        await self._async_send({"mode": value})
 
     async def async_turn_on(self) -> None:
         """Turn the thermostat on in auto mode."""
@@ -222,18 +269,14 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         """Set the fan mode."""
         if fan_mode not in self._attr_fan_modes:
             raise ValueError(f"Unsupported fan mode: {fan_mode}")
-        await self.coordinator.async_send_command(
-            self._device.device_id, {"fan": fan_mode}
-        )
+        await self._async_send({"fan": fan_mode})
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Turn eco mode on or off."""
         if preset_mode not in self._attr_preset_modes:
             raise ValueError(f"Unsupported preset: {preset_mode}")
-        await self.coordinator.async_call_method(
-            self._device.device_id,
-            "setECO",
-            {"mode": "on" if preset_mode == PRESET_ECO else "off"},
+        await self._async_send(
+            {"mode": "on" if preset_mode == PRESET_ECO else "off"}, method="setECO"
         )
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
@@ -262,7 +305,7 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
                 params["mode"] = value
         if not params:
             return
-        await self.coordinator.async_send_command(self._device.device_id, params)
+        await self._async_send(params, setpoint="mode" not in params)
 
 
 # Home Assistant 2026.11 renamed the climate temperature members with a native_
