@@ -41,6 +41,10 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 type DeviceRegistryListener = Callable[[list[Device], list[Device]], None]
 TRANSIENT_DEVICE_UNREACHABLE = "000201"
+# The device rejected the request because it is still applying an earlier
+# one (seen from thermostats). Nothing was applied, so a retry is safe.
+DEVICE_BUSY = "020104"
+DEVICE_BUSY_RETRY_DELAY = 1.5
 STALE_REPORT_AGE = timedelta(hours=12)
 MQTT_EVENT_MAX_DELAY = timedelta(minutes=30)
 SET_STATE_TRANSPORT_RETRY_DELAY = 2.0
@@ -822,6 +826,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             try:
                 return await self._client.get_state(device)
             except ApiError as err:
+                if err.code == DEVICE_BUSY and attempt < attempts:
+                    await asyncio.sleep(DEVICE_BUSY_RETRY_DELAY)
+                    continue
                 if err.code != TRANSIENT_DEVICE_UNREACHABLE:
                     raise
                 if attempt < attempts:
@@ -845,6 +852,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             try:
                 return await self._client.set_state(device, params)
             except ApiError as err:
+                if err.code == DEVICE_BUSY and attempt < attempts:
+                    await asyncio.sleep(DEVICE_BUSY_RETRY_DELAY)
+                    continue
                 if err.code != TRANSIENT_DEVICE_UNREACHABLE:
                     raise
                 if attempt < attempts:

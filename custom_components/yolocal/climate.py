@@ -74,6 +74,15 @@ def build_climate_entities(
     return [YoLocalThermostat(coordinator, device)]
 
 
+def _device_setpoint(value: Any) -> float:
+    """Round a Celsius setpoint to the 0.5 degree steps the thermostat stores.
+
+    Every captured setpoint is a multiple of 0.5, including ones chosen in
+    Fahrenheit in the YoLink app (67 F was stored as 19.5 C).
+    """
+    return round(float(value) * 2) / 2
+
+
 def _as_float(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -87,14 +96,27 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
     """Climate entity for a YoLink thermostat."""
 
     _attr_name = None  # Use device name
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes: ClassVar[list[HVACMode]] = list(YOLINK_TO_HVAC_MODE.values())
     _attr_fan_modes: ClassVar[list[str]] = [FAN_AUTO, FAN_ON]
     _attr_preset_modes: ClassVar[list[str]] = [PRESET_NONE, PRESET_ECO]
     _attr_min_temp = 5
     _attr_max_temp = 35
-    _attr_target_temperature_step = 0.5
     _enable_turn_on_off_backwards_compatibility = False
+
+    @property
+    def target_temperature_step(self) -> float:
+        """Offer whole degrees in Fahrenheit and the device's 0.5 in Celsius.
+
+        Home Assistant applies this step in the user's display unit, and shows
+        Fahrenheit setpoints as whole degrees, so a 0.5 F step looks broken.
+        """
+        hass = getattr(self, "hass", None)
+        unit = getattr(getattr(getattr(hass, "config", None), "units", None),
+                       "temperature_unit", None)
+        if unit == UnitOfTemperature.FAHRENHEIT:
+            return 1.0
+        return 0.5
 
     @property
     def _yolink_mode(self) -> Any:
@@ -123,7 +145,7 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         return BASE_FEATURES
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return the measured temperature."""
         return _as_float(self.state_value("temperature"))
 
@@ -133,7 +155,7 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         return _as_float(self.state_value("humidity"))
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the active setpoint in heat or cool mode."""
         mode = self.hvac_mode
         if mode == HVACMode.HEAT:
@@ -143,14 +165,14 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         return None
 
     @property
-    def target_temperature_low(self) -> float | None:
+    def native_target_temperature_low(self) -> float | None:
         """Return the heating setpoint in auto mode."""
         if self.hvac_mode != HVACMode.AUTO:
             return None
         return _as_float(self.state_value("lowTemp"))
 
     @property
-    def target_temperature_high(self) -> float | None:
+    def native_target_temperature_high(self) -> float | None:
         """Return the cooling setpoint in auto mode."""
         if self.hvac_mode != HVACMode.AUTO:
             return None
@@ -221,15 +243,15 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         high = kwargs.get(ATTR_TARGET_TEMP_HIGH)
         single = kwargs.get(ATTR_TEMPERATURE)
         if low is not None:
-            params["lowTemp"] = round(float(low), 1)
+            params["lowTemp"] = _device_setpoint(low)
         if high is not None:
-            params["highTemp"] = round(float(high), 1)
+            params["highTemp"] = _device_setpoint(high)
         if single is not None:
             mode = HVAC_MODE_TO_YOLINK.get(kwargs.get("hvac_mode")) or self._yolink_mode
             if mode == "cool":
-                params["highTemp"] = round(float(single), 1)
+                params["highTemp"] = _device_setpoint(single)
             elif mode == "heat":
-                params["lowTemp"] = round(float(single), 1)
+                params["lowTemp"] = _device_setpoint(single)
             else:
                 raise ValueError(
                     "Set a low and high target temperature in auto mode"
@@ -241,3 +263,17 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         if not params:
             return
         await self.coordinator.async_send_command(self._device.device_id, params)
+
+
+# Home Assistant 2026.11 renamed the climate temperature members with a native_
+# prefix and warns about the old names. Older releases only read the old names,
+# so serve them the same values there.
+if not hasattr(ClimateEntity, "native_current_temperature"):
+    YoLocalThermostat._attr_temperature_unit = UnitOfTemperature.CELSIUS
+    for _name in (
+        "current_temperature",
+        "target_temperature",
+        "target_temperature_low",
+        "target_temperature_high",
+    ):
+        setattr(YoLocalThermostat, _name, getattr(YoLocalThermostat, f"native_{_name}"))

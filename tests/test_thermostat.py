@@ -21,6 +21,7 @@ from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
 from custom_components.yolocal.climate import (
     YoLocalThermostat,
+    _device_setpoint,
     build_climate_entities,
 )
 from custom_components.yolocal.const import PLATFORMS
@@ -86,11 +87,11 @@ def test_auto_mode_reports_range_and_readings() -> None:
 
     assert entity.hvac_mode == "auto"
     assert entity.hvac_action == "cooling"
-    assert entity.current_temperature == 21.5
+    assert entity.native_current_temperature == 21.5
     assert entity.current_humidity == 40
-    assert entity.target_temperature is None
-    assert entity.target_temperature_low == 20.0
-    assert entity.target_temperature_high == 25.5
+    assert entity.native_target_temperature is None
+    assert entity.native_target_temperature_low == 20.0
+    assert entity.native_target_temperature_high == 25.5
     assert entity.fan_mode == "auto"
     assert entity.preset_mode == "none"
     assert entity.supported_features & 2  # TARGET_TEMPERATURE_RANGE
@@ -105,8 +106,8 @@ def test_single_setpoint_follows_mode(mode: str, expected: float) -> None:
     coordinator, device, entity = _make_thermostat()
     coordinator._states[device.device_id] = _thermostat_state(mode=mode)
 
-    assert entity.target_temperature == expected
-    assert entity.target_temperature_low is None
+    assert entity.native_target_temperature == expected
+    assert entity.native_target_temperature_low is None
     assert entity.supported_features & 1  # TARGET_TEMPERATURE
 
 
@@ -121,7 +122,7 @@ def test_off_and_unknown_values() -> None:
 
     coordinator._states[device.device_id] = {}
     assert entity.hvac_mode is None
-    assert entity.current_temperature is None
+    assert entity.native_current_temperature is None
     assert entity.preset_mode is None
 
 
@@ -210,9 +211,9 @@ def test_mqtt_report_merges_into_thermostat_state() -> None:
     )
     coordinator._states[device.device_id] = merged
 
-    assert entity.current_temperature == 22.0
+    assert entity.native_current_temperature == 22.0
     assert entity.hvac_action == "heating"
-    assert entity.target_temperature == 20.0
+    assert entity.native_target_temperature == 20.0
     assert entity.current_humidity == 40
 
 
@@ -251,9 +252,9 @@ def test_replay_initial_get_state() -> None:
 
     assert entity.hvac_mode == "heat"
     assert entity.hvac_action == "heating"
-    assert entity.current_temperature == 18.8
+    assert entity.native_current_temperature == 18.8
     assert entity.current_humidity == 37
-    assert entity.target_temperature == 19.5
+    assert entity.native_target_temperature == 19.5
     assert entity.fan_mode == "auto"
     assert entity.preset_mode == "none"
 
@@ -265,8 +266,8 @@ def test_replay_status_change_report_updates_mode_and_range() -> None:
 
     assert entity.hvac_mode == "auto"
     assert entity.hvac_action == "idle"
-    assert entity.target_temperature_low == 21
-    assert entity.target_temperature_high == 24.5
+    assert entity.native_target_temperature_low == 21
+    assert entity.native_target_temperature_high == 24.5
     assert entity.available is True
 
 
@@ -276,7 +277,7 @@ def test_replay_get_state_report_applies_mode_change() -> None:
     coordinator._on_device_event(_captured_event("mqtt_0006.json"))
 
     assert entity.hvac_mode == "cool"
-    assert entity.target_temperature == 24.5
+    assert entity.native_target_temperature == 24.5
 
 
 def test_replay_stale_set_state_echo_is_read_back_not_applied(monkeypatch) -> None:
@@ -314,3 +315,107 @@ def test_replay_set_state_echo_schedules_one_pending_readback() -> None:
     for task in coordinator.hass._scheduled_coroutines:
         task.close()
 
+
+
+def _with_display_unit(entity: YoLocalThermostat, unit: str) -> None:
+    entity.hass = SimpleNamespace(
+        config=SimpleNamespace(units=SimpleNamespace(temperature_unit=unit))
+    )
+
+
+def test_step_is_whole_degrees_in_fahrenheit_and_half_in_celsius() -> None:
+    _, _, entity = _make_thermostat()
+    _with_display_unit(entity, "F")
+    assert entity.target_temperature_step == 1.0
+
+    _with_display_unit(entity, "C")
+    assert entity.target_temperature_step == 0.5
+
+
+def test_setpoints_round_to_half_degree_celsius() -> None:
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    calls = _record_writes(coordinator, _thermostat_state(mode="heat"))
+
+    # 72 F arrives from Home Assistant as 22.22 C.
+    asyncio.run(entity.async_set_temperature(temperature=(72 - 32) / 1.8))
+    asyncio.run(entity.async_set_temperature(temperature=22.3))
+
+    assert calls[0] == ("setState", {"lowTemp": 22.0})
+    assert calls[2] == ("setState", {"lowTemp": 22.5})
+
+
+def test_every_whole_fahrenheit_setpoint_reads_back_unchanged() -> None:
+    """A whole-degree F choice must still show as that degree after rounding."""
+    for fahrenheit in range(41, 96):
+        stored = _device_setpoint((fahrenheit - 32) / 1.8)
+        assert round(stored * 1.8 + 32) == fahrenheit
+
+
+def test_old_home_assistant_reads_the_same_values_through_old_names(
+    monkeypatch,
+) -> None:
+    """Before 2026.11, Home Assistant only reads the un-prefixed names."""
+    import importlib
+
+    from homeassistant.components import climate as ha_climate
+
+    from custom_components.yolocal import climate as climate_module
+
+    monkeypatch.delattr(ha_climate.ClimateEntity, "native_current_temperature")
+    old = importlib.reload(climate_module)
+    try:
+        coordinator, device, _ = _make_thermostat()
+        entity = old.YoLocalThermostat(coordinator, device)
+        coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+        assert entity._attr_temperature_unit == "C"
+        assert entity.current_temperature == 21.5
+        assert entity.target_temperature == 20.0
+    finally:
+        monkeypatch.undo()
+        importlib.reload(climate_module)
+
+
+def test_busy_reply_is_retried_for_set_and_get(monkeypatch) -> None:
+    """020104 means the thermostat rejected the request; retrying is safe."""
+    from custom_components.yolocal.api.client import ApiError
+
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    monkeypatch.setattr(coordinator_module, "DEVICE_BUSY_RETRY_DELAY", 0)
+    calls: list[str] = []
+
+    async def set_state(_device: Device, params: dict[str, object]):
+        calls.append("setState")
+        if calls.count("setState") == 1:
+            raise ApiError("020104", "Device is busy, try again later.", "Thermostat.setState")
+        return {}
+
+    async def get_state(_device: Device):
+        calls.append("getState")
+        if calls.count("getState") == 1:
+            raise ApiError("020104", "Device is busy, try again later.", "Thermostat.getState")
+        return _thermostat_state(mode="heat", lowTemp=21.0)
+
+    coordinator._client = SimpleNamespace(set_state=set_state, get_state=get_state)
+    asyncio.run(entity.async_set_temperature(temperature=21))
+
+    assert calls == ["setState", "setState", "getState", "getState"]
+    assert entity.native_target_temperature == 21.0
+    assert coordinator.get_state(device.device_id)["online"] is True
+
+
+def test_persistent_busy_is_reported_without_marking_offline(monkeypatch) -> None:
+    from custom_components.yolocal.api.client import ApiError
+
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    monkeypatch.setattr(coordinator_module, "DEVICE_BUSY_RETRY_DELAY", 0)
+
+    async def set_state(_device: Device, params: dict[str, object]):
+        raise ApiError("020104", "Device is busy, try again later.", "Thermostat.setState")
+
+    coordinator._client = SimpleNamespace(set_state=set_state)
+    with pytest.raises(ApiError):
+        asyncio.run(entity.async_set_temperature(temperature=21))
+    assert coordinator.get_state(device.device_id)["online"] is True

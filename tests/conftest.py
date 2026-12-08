@@ -409,6 +409,10 @@ def _install_homeassistant_stubs() -> None:
     climate = ModuleType("homeassistant.components.climate")
 
     class ClimateEntity:
+        # Home Assistant 2026.11+ temperature members.
+        native_current_temperature = None
+        native_target_temperature = None
+
         async def async_remove(self) -> None:
             return None
 
@@ -450,6 +454,7 @@ def _install_homeassistant_stubs() -> None:
 
     class UnitOfTemperature:
         CELSIUS = "C"
+        FAHRENHEIT = "F"
 
     class UnitOfPower:
         WATT = "W"
