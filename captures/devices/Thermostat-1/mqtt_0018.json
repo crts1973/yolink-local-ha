@@ -1,0 +1,50 @@
+{
+  "captured_at": "2026-12-02T03:05:28.268785+00:00",
+  "device_id": "Thermostat-1",
+  "device_name": "Thermostat-1",
+  "display_type": "Thermostat",
+  "env_name": "YOLINK_THERMOSTAT_4004_SERIAL",
+  "mqtt_payload": {
+    "data": {
+      "eco": {
+        "highTemp": 3,
+        "lowTemp": 3,
+        "mode": "off"
+      },
+      "humidityCorrection": 0,
+      "loraInfo": {
+        "devNetType": "C",
+        "gatewayId": "REDACTED",
+        "gateways": 1,
+        "signal": -35
+      },
+      "setting": {},
+      "state": {
+        "fan": "auto",
+        "highTemp": 24.5,
+        "humidity": 36,
+        "lowTemp": 20,
+        "mode": "heat",
+        "other": {
+          "auxiliaryHeat": false,
+          "drRunning": false,
+          "secondStage": false
+        },
+        "running": "idle",
+        "sche": "hold",
+        "tempMode": "f",
+        "temperature": 18.8
+      },
+      "tempCorrection": 0,
+      "tz": 0,
+      "version": "0411"
+    },
+    "deviceId": "Thermostat-1",
+    "event": "Thermostat.setState",
+    "msgid": "1796180728273",
+    "time": 1796180728274
+  },
+  "raw_type": "Thermostat",
+  "sequence": 18,
+  "topic": "ylsubnet/REDACTED_NET_ID/Thermostat-1/report"
+}

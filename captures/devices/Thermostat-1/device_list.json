@@ -1,0 +1,14 @@
+{
+  "code": "000000",
+  "devices": [
+    {
+      "appEui": "REDACTED",
+      "deviceId": "Thermostat-1",
+      "name": "Thermostat-1",
+      "token": "REDACTED",
+      "type": "Thermostat"
+    }
+  ],
+  "method": "Home.getDeviceList",
+  "note": "Home.getDeviceList reply, reduced to the captured thermostat"
+}

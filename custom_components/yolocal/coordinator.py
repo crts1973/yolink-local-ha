@@ -34,6 +34,7 @@ from .const import (
     DEVICE_DISCOVERY_INTERVAL,
     DOMAIN,
     EVENT_DATA_RECORD,
+    THERMOSTAT_DEVICE_TYPES,
     UPDATE_INTERVAL,
 )
 
@@ -43,6 +44,9 @@ TRANSIENT_DEVICE_UNREACHABLE = "000201"
 STALE_REPORT_AGE = timedelta(hours=12)
 MQTT_EVENT_MAX_DELAY = timedelta(minutes=30)
 SET_STATE_TRANSPORT_RETRY_DELAY = 2.0
+# Reading a thermostat back while the hub is still applying a setState fails
+# with 020104, so the readback after a setState echo waits briefly.
+THERMOSTAT_READBACK_DELAY = 1.5
 DEVICE_DISCOVERY_MIN_SPACING = timedelta(seconds=10)
 HUB_HEALTH_FAILURE_THRESHOLD = 2
 MQTT_DUPLICATE_WINDOW = 300.0
@@ -245,6 +249,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
         self._contact_store_enabled = False
         self._logged_stale_offline_reports: dict[str, str] = {}
+        self._thermostat_readbacks: dict[str, asyncio.Task[None] | Any] = {}
 
     @property
     def devices(self) -> dict[str, Device]:
@@ -934,6 +939,9 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if self._reconnect_task:
             self._reconnect_task.cancel()
             self._reconnect_task = None
+        for task in self._thermostat_readbacks.values():
+            task.cancel()
+        self._thermostat_readbacks.clear()
         clients = [
             *self._retired_mqtt_clients,
             *self._mqtt_clients.values(),
@@ -1106,6 +1114,13 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._on_thsensor_data_record(event)
             return
 
+        if (
+            device.device_type in THERMOSTAT_DEVICE_TYPES
+            and event.event == "Thermostat.setState"
+        ):
+            self._on_thermostat_set_state_echo(device)
+            return
+
         event_data = event.data if isinstance(event.data, dict) else {}
         normalized_event = self._normalize_mqtt_event(device, event_data)
         if device.device_type == "THSensor":
@@ -1147,6 +1162,36 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 device_id, "mqtt", "event", prior, normalized_event
             )
         self._update_device_state(device_id, merged)
+
+    def _on_thermostat_set_state_echo(self, device: Device) -> None:
+        """Read a thermostat back instead of trusting its setState echo.
+
+        The hub's ``Thermostat.setState`` report can carry the state from before
+        the change (captures/devices/Thermostat-1), so applying it would briefly
+        undo a mode or fan change. It still proves the device is in contact.
+        """
+        if self._record_contact(device.device_id, dt_util.utcnow(), "mqtt_event"):
+            self._update_device_state(
+                device.device_id,
+                self._apply_contact_record(
+                    device.device_id,
+                    {**self._states.get(device.device_id, {}), "online": True},
+                ),
+            )
+        pending = self._thermostat_readbacks.get(device.device_id)
+        if pending is not None and not pending.done():
+            pending.cancel()
+        self._thermostat_readbacks[device.device_id] = self._create_background_task(
+            self._async_thermostat_readback(device),
+            f"{DOMAIN} thermostat readback {device.device_id}",
+        )
+
+    async def _async_thermostat_readback(self, device: Device) -> None:
+        """Refresh a thermostat shortly after the hub applied a setState."""
+        await asyncio.sleep(THERMOSTAT_READBACK_DELAY)
+        if self._shutdown or device.device_id not in self._devices:
+            return
+        await self._async_refresh_after_command(device)
 
     def _on_thsensor_data_record(self, event: DeviceEvent) -> None:
         """Apply recorded measurements without confusing sample and receipt times."""
@@ -1354,7 +1399,13 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         """Normalize an HTTP getState payload to the coordinator's canonical shape."""
         normalized_state = (
             self._normalize_mqtt_event(device, state)
-            if device is not None and device.device_type == "WaterMeterController"
+            if device is not None
+            and (
+                device.device_type == "WaterMeterController"
+                # Thermostat getState returns eco beside state, like its MQTT
+                # report; flattening both keeps eco in one place.
+                or device.device_type in THERMOSTAT_DEVICE_TYPES
+            )
             else self._sanitize_state_payload(state)
         )
         normalized_state.setdefault("online", True)
@@ -1842,6 +1893,38 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             raise ValueError(f"Unknown device: {device_id}")
         await self._client.call_method(device, "toggle")
 
+    async def async_call_method(
+        self, device_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Call an idempotent device method once, then refresh its state.
+
+        Unlike ``async_send_command`` this is not retried, so use it only for
+        methods outside ``setState`` (for example ``Thermostat.setECO``).
+        """
+        device = self._devices.get(device_id)
+        if not device:
+            raise ValueError(f"Unknown device: {device_id}")
+        result = await self._client.call_method(device, method, params)
+        await self._async_refresh_after_command(device)
+        return result
+
+    async def _async_refresh_after_command(self, device: Device) -> None:
+        """Read back authoritative state after a write."""
+        try:
+            state = await self._async_get_state_with_retry(device)
+            if state is not None:
+                normalized_state = self._normalize_http_state(state, device)
+                self._update_device_state(
+                    device.device_id,
+                    self._merge_command_http_state(device.device_id, normalized_state),
+                )
+        except Exception:
+            _LOGGER.warning(
+                "Failed to refresh state after command for %s",
+                device.name,
+                exc_info=True,
+            )
+
     async def async_send_command(
         self, device_id: str, params: dict[str, Any]
     ) -> dict[str, Any]:
@@ -1850,20 +1933,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if not device:
             raise ValueError(f"Unknown device: {device_id}")
         result = await self._async_send_command_with_transport_recovery(device, params)
-        try:
-            state = await self._async_get_state_with_retry(device)
-            if state is not None:
-                normalized_state = self._normalize_http_state(state, device)
-                self._update_device_state(
-                    device_id,
-                    self._merge_command_http_state(device_id, normalized_state),
-                )
-        except Exception:
-            _LOGGER.warning(
-                "Failed to refresh state after command for %s",
-                device.name,
-                exc_info=True,
-            )
+        await self._async_refresh_after_command(device)
         return result
 
 

@@ -1,0 +1,243 @@
+"""Climate platform for YoLink Local integration (YoLink thermostats).
+
+Field names and commands follow YoLink's open API for ``Thermostat`` devices
+(for example the YS4004-UC): ``setState`` takes ``mode``, ``fan``, ``lowTemp``
+and ``highTemp``; ``setECO`` takes ``mode`` ``on``/``off``. Temperatures are in
+Celsius. ``lowTemp`` is the heating setpoint and ``highTemp`` the cooling
+setpoint.
+"""
+
+from __future__ import annotations
+
+from typing import Any, ClassVar
+
+from homeassistant.components.climate import (
+    ATTR_TARGET_TEMP_HIGH,
+    ATTR_TARGET_TEMP_LOW,
+    FAN_AUTO,
+    FAN_ON,
+    PRESET_ECO,
+    PRESET_NONE,
+    ClimateEntity,
+    ClimateEntityFeature,
+    HVACAction,
+    HVACMode,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from .const import THERMOSTAT_DEVICE_TYPES
+from .coordinator import YoLocalCoordinator
+from .entity import YoLocalEntity, async_setup_device_entities
+
+YOLINK_TO_HVAC_MODE = {
+    "off": HVACMode.OFF,
+    "heat": HVACMode.HEAT,
+    "cool": HVACMode.COOL,
+    "auto": HVACMode.AUTO,
+}
+HVAC_MODE_TO_YOLINK = {mode: value for value, mode in YOLINK_TO_HVAC_MODE.items()}
+
+YOLINK_TO_HVAC_ACTION = {
+    "heat": HVACAction.HEATING,
+    "cool": HVACAction.COOLING,
+    "idle": HVACAction.IDLE,
+}
+
+BASE_FEATURES = (
+    ClimateEntityFeature.FAN_MODE
+    | ClimateEntityFeature.PRESET_MODE
+    | ClimateEntityFeature.TURN_ON
+    | ClimateEntityFeature.TURN_OFF
+)
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up YoLink climate entities from a config entry."""
+    await async_setup_device_entities(
+        hass, entry, async_add_entities, build_climate_entities
+    )
+
+
+def build_climate_entities(
+    coordinator: YoLocalCoordinator, device
+) -> list[YoLocalThermostat]:
+    """Build a climate entity for YoLink thermostats."""
+    if device.device_type not in THERMOSTAT_DEVICE_TYPES:
+        return []
+    return [YoLocalThermostat(coordinator, device)]
+
+
+def _as_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+class YoLocalThermostat(YoLocalEntity, ClimateEntity):
+    """Climate entity for a YoLink thermostat."""
+
+    _attr_name = None  # Use device name
+    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_hvac_modes: ClassVar[list[HVACMode]] = list(YOLINK_TO_HVAC_MODE.values())
+    _attr_fan_modes: ClassVar[list[str]] = [FAN_AUTO, FAN_ON]
+    _attr_preset_modes: ClassVar[list[str]] = [PRESET_NONE, PRESET_ECO]
+    _attr_min_temp = 5
+    _attr_max_temp = 35
+    _attr_target_temperature_step = 0.5
+    _enable_turn_on_off_backwards_compatibility = False
+
+    @property
+    def _yolink_mode(self) -> Any:
+        return self.state_value("mode")
+
+    @property
+    def hvac_mode(self) -> HVACMode | None:
+        """Return the current HVAC mode."""
+        return YOLINK_TO_HVAC_MODE.get(self._yolink_mode)
+
+    @property
+    def hvac_action(self) -> HVACAction | None:
+        """Return what the equipment is doing right now."""
+        if self.hvac_mode == HVACMode.OFF:
+            return HVACAction.OFF
+        return YOLINK_TO_HVAC_ACTION.get(self.state_value("running"))
+
+    @property
+    def supported_features(self) -> int:
+        """Offer a single setpoint in heat/cool and a range in auto."""
+        mode = self.hvac_mode
+        if mode == HVACMode.AUTO:
+            return BASE_FEATURES | ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
+        if mode in (HVACMode.HEAT, HVACMode.COOL):
+            return BASE_FEATURES | ClimateEntityFeature.TARGET_TEMPERATURE
+        return BASE_FEATURES
+
+    @property
+    def current_temperature(self) -> float | None:
+        """Return the measured temperature."""
+        return _as_float(self.state_value("temperature"))
+
+    @property
+    def current_humidity(self) -> float | None:
+        """Return the measured humidity."""
+        return _as_float(self.state_value("humidity"))
+
+    @property
+    def target_temperature(self) -> float | None:
+        """Return the active setpoint in heat or cool mode."""
+        mode = self.hvac_mode
+        if mode == HVACMode.HEAT:
+            return _as_float(self.state_value("lowTemp"))
+        if mode == HVACMode.COOL:
+            return _as_float(self.state_value("highTemp"))
+        return None
+
+    @property
+    def target_temperature_low(self) -> float | None:
+        """Return the heating setpoint in auto mode."""
+        if self.hvac_mode != HVACMode.AUTO:
+            return None
+        return _as_float(self.state_value("lowTemp"))
+
+    @property
+    def target_temperature_high(self) -> float | None:
+        """Return the cooling setpoint in auto mode."""
+        if self.hvac_mode != HVACMode.AUTO:
+            return None
+        return _as_float(self.state_value("highTemp"))
+
+    @property
+    def fan_mode(self) -> str | None:
+        """Return the fan setting."""
+        fan = self.state_value("fan")
+        return fan if fan in self._attr_fan_modes else None
+
+    @property
+    def _eco_mode(self) -> Any:
+        eco = self.state_value("eco", fallback=True)
+        if isinstance(eco, dict):
+            return eco.get("mode")
+        return None
+
+    @property
+    def preset_mode(self) -> str | None:
+        """Return eco when the thermostat reports eco mode on."""
+        eco = self._eco_mode
+        if eco == "on":
+            return PRESET_ECO
+        if eco == "off":
+            return PRESET_NONE
+        return None
+
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        """Set the HVAC mode."""
+        value = HVAC_MODE_TO_YOLINK.get(hvac_mode)
+        if value is None:
+            raise ValueError(f"Unsupported HVAC mode: {hvac_mode}")
+        await self.coordinator.async_send_command(
+            self._device.device_id, {"mode": value}
+        )
+
+    async def async_turn_on(self) -> None:
+        """Turn the thermostat on in auto mode."""
+        await self.async_set_hvac_mode(HVACMode.AUTO)
+
+    async def async_turn_off(self) -> None:
+        """Turn the thermostat off."""
+        await self.async_set_hvac_mode(HVACMode.OFF)
+
+    async def async_set_fan_mode(self, fan_mode: str) -> None:
+        """Set the fan mode."""
+        if fan_mode not in self._attr_fan_modes:
+            raise ValueError(f"Unsupported fan mode: {fan_mode}")
+        await self.coordinator.async_send_command(
+            self._device.device_id, {"fan": fan_mode}
+        )
+
+    async def async_set_preset_mode(self, preset_mode: str) -> None:
+        """Turn eco mode on or off."""
+        if preset_mode not in self._attr_preset_modes:
+            raise ValueError(f"Unsupported preset: {preset_mode}")
+        await self.coordinator.async_call_method(
+            self._device.device_id,
+            "setECO",
+            {"mode": "on" if preset_mode == PRESET_ECO else "off"},
+        )
+
+    async def async_set_temperature(self, **kwargs: Any) -> None:
+        """Set the heating and/or cooling setpoint."""
+        params: dict[str, Any] = {}
+        low = kwargs.get(ATTR_TARGET_TEMP_LOW)
+        high = kwargs.get(ATTR_TARGET_TEMP_HIGH)
+        single = kwargs.get(ATTR_TEMPERATURE)
+        if low is not None:
+            params["lowTemp"] = round(float(low), 1)
+        if high is not None:
+            params["highTemp"] = round(float(high), 1)
+        if single is not None:
+            mode = HVAC_MODE_TO_YOLINK.get(kwargs.get("hvac_mode")) or self._yolink_mode
+            if mode == "cool":
+                params["highTemp"] = round(float(single), 1)
+            elif mode == "heat":
+                params["lowTemp"] = round(float(single), 1)
+            else:
+                raise ValueError(
+                    "Set a low and high target temperature in auto mode"
+                )
+        if "hvac_mode" in kwargs and kwargs["hvac_mode"] is not None:
+            value = HVAC_MODE_TO_YOLINK.get(kwargs["hvac_mode"])
+            if value is not None:
+                params["mode"] = value
+        if not params:
+            return
+        await self.coordinator.async_send_command(self._device.device_id, params)
