@@ -12,6 +12,7 @@ from yolink_test_helpers import make_coordinator, make_device, make_device_id
 from custom_components.yolocal.api.client import ApiError
 from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
+from custom_components.yolocal.coordinator import STATE_REFRESH_CONCURRENCY
 from custom_components.yolocal.entity import YoLocalEntity
 
 
@@ -531,6 +532,40 @@ def test_async_update_data_refreshes_devices_concurrently() -> None:
 
     assert refreshed[first.device_id]["state"]["battery"] == 4
     assert refreshed[second.device_id]["state"]["battery"] == 4
+
+
+def test_async_update_data_limits_concurrent_getstate_requests() -> None:
+    """The refresh should not flood the hub with every getState at once."""
+    coordinator = make_coordinator()
+    devices = [
+        make_device(device_id=make_device_id(f"device{index}"), device_type="DoorSensor")
+        for index in range(STATE_REFRESH_CONCURRENCY * 3 + 1)
+    ]
+    coordinator._devices = {device.device_id: device for device in devices}
+
+    async def run_refresh() -> tuple[dict[str, dict[str, object]], int]:
+        in_flight = 0
+        peak = 0
+
+        async def get_state(_device: Device) -> dict[str, object]:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            in_flight -= 1
+            return {"state": {"battery": 4}}
+
+        coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+        refreshed = await asyncio.wait_for(coordinator._async_update_data(), timeout=1)
+        return refreshed, peak
+
+    refreshed, peak = asyncio.run(run_refresh())
+
+    assert peak == STATE_REFRESH_CONCURRENCY
+    assert all(
+        refreshed[device.device_id]["state"]["battery"] == 4 for device in devices
+    )
 
 
 def test_async_update_data_merges_http_results_with_current_state() -> None:

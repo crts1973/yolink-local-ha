@@ -45,6 +45,10 @@ TRANSIENT_DEVICE_UNREACHABLE = "000201"
 # one (seen from thermostats). Nothing was applied, so a retry is safe.
 DEVICE_BUSY = "020104"
 DEVICE_BUSY_RETRY_DELAY = 1.5
+# The hub queries mains-powered devices live over LoRa; too many simultaneous
+# getState requests make it answer 000201 for them, so the periodic refresh
+# keeps only this many in flight.
+STATE_REFRESH_CONCURRENCY = 4
 STALE_REPORT_AGE = timedelta(hours=12)
 MQTT_EVENT_MAX_DELAY = timedelta(minutes=30)
 SET_STATE_TRANSPORT_RETRY_DELAY = 2.0
@@ -673,14 +677,16 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         """Refresh device state from the hub and merge it into the cache."""
+        limit = asyncio.Semaphore(STATE_REFRESH_CONCURRENCY)
+
+        async def refresh(
+            device_id: str, device: Device
+        ) -> tuple[str, dict[str, Any] | None, bool, bool]:
+            async with limit:
+                return await self._async_refresh_device_state(device_id, device)
+
         results = await asyncio.gather(
-            *(
-                self._async_refresh_device_state(
-                    device_id,
-                    device,
-                )
-                for device_id, device in self._devices.items()
-            )
+            *(refresh(device_id, device) for device_id, device in self._devices.items())
         )
 
         refreshed_states = self._states.copy()
