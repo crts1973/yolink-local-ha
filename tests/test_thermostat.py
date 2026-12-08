@@ -399,7 +399,13 @@ def test_busy_reply_is_retried_for_set_and_get(monkeypatch) -> None:
         return _thermostat_state(mode="heat", lowTemp=21.0)
 
     coordinator._client = SimpleNamespace(set_state=set_state, get_state=get_state)
+    monkeypatch.setattr(coordinator_module, "THERMOSTAT_READBACK_DELAY", 0)
     asyncio.run(entity.async_set_temperature(temperature=21))
+
+    # The confirming read is not retried in place; it is deferred.
+    assert calls == ["setState", "setState", "getState"]
+    readback = coordinator._thermostat_readbacks[device.device_id]
+    asyncio.run(readback.coro)
 
     assert calls == ["setState", "setState", "getState", "getState"]
     assert entity.native_target_temperature == 21.0
@@ -508,3 +514,34 @@ def test_unreachable_command_is_reported_as_a_readable_error(monkeypatch) -> Non
 
 async def _no_sleep(_delay: float) -> None:
     return None
+
+
+def test_busy_after_command_defers_once_without_warning(monkeypatch, caplog) -> None:
+    """A thermostat still busy after a change is read back later, quietly."""
+    from custom_components.yolocal.api.client import ApiError
+
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    monkeypatch.setattr(coordinator_module, "DEVICE_BUSY_RETRY_DELAY", 0)
+    monkeypatch.setattr(coordinator_module, "THERMOSTAT_READBACK_DELAY", 0)
+    reads = 0
+
+    async def set_state(_device: Device, params: dict[str, object]):
+        return {}
+
+    async def get_state(_device: Device):
+        nonlocal reads
+        reads += 1
+        raise ApiError("020104", "Device is busy, try again later.", "Thermostat.getState")
+
+    coordinator._client = SimpleNamespace(set_state=set_state, get_state=get_state)
+    asyncio.run(entity.async_set_temperature(temperature=21))
+    assert reads == 1
+
+    readback = coordinator._thermostat_readbacks[device.device_id]
+    asyncio.run(readback.coro)
+
+    # The delayed read retries, but a still-busy device is not chased further.
+    assert reads == 4
+    assert coordinator._thermostat_readbacks[device.device_id] is readback
+    assert "Failed to refresh state" not in caplog.text

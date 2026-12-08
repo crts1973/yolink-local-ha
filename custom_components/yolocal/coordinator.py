@@ -1230,6 +1230,10 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     {**self._states.get(device.device_id, {}), "online": True},
                 ),
             )
+        self._schedule_thermostat_readback(device)
+
+    def _schedule_thermostat_readback(self, device: Device) -> None:
+        """Read a thermostat back shortly, replacing any readback still pending."""
         pending = self._thermostat_readbacks.get(device.device_id)
         if pending is not None and not pending.done():
             pending.cancel()
@@ -1243,7 +1247,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         await asyncio.sleep(THERMOSTAT_READBACK_DELAY)
         if self._shutdown or device.device_id not in self._devices:
             return
-        await self._async_refresh_after_command(device)
+        await self._async_refresh_after_command(device, defer_when_busy=False)
 
     def _on_thsensor_data_record(self, event: DeviceEvent) -> None:
         """Apply recorded measurements without confusing sample and receipt times."""
@@ -1960,15 +1964,43 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         await self._async_refresh_after_command(device)
         return result
 
-    async def _async_refresh_after_command(self, device: Device) -> None:
-        """Read back authoritative state after a write."""
+    async def _async_refresh_after_command(
+        self, device: Device, *, defer_when_busy: bool = True
+    ) -> None:
+        """Read back authoritative state after a write.
+
+        A thermostat can stay busy for several seconds after accepting a
+        change. Retrying the read here would hold up the next queued command,
+        so the read is deferred to one delayed readback instead.
+        """
+        thermostat = device.device_type in THERMOSTAT_DEVICE_TYPES
         try:
-            state = await self._async_get_state_with_retry(device)
-            if state is not None:
+            state = await self._async_get_state_with_retry(
+                device, attempts=1 if thermostat and defer_when_busy else 3
+            )
+            if state is None and thermostat and defer_when_busy:
+                self._schedule_thermostat_readback(device)
+            elif state is not None:
                 normalized_state = self._normalize_http_state(state, device)
                 self._update_device_state(
                     device.device_id,
                     self._merge_command_http_state(device.device_id, normalized_state),
+                )
+        except ApiError as err:
+            if err.code != DEVICE_BUSY:
+                _LOGGER.warning(
+                    "Failed to refresh state after command for %s: %s",
+                    device.name,
+                    err,
+                )
+            elif thermostat and defer_when_busy:
+                _LOGGER.debug(
+                    "%s busy after command; reading it back shortly", device.name
+                )
+                self._schedule_thermostat_readback(device)
+            else:
+                _LOGGER.debug(
+                    "%s still busy; its next report will update it", device.name
                 )
         except Exception:
             _LOGGER.warning(
