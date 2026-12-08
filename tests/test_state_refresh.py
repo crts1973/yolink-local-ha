@@ -782,3 +782,57 @@ def test_async_setup_defers_initial_data_publication() -> None:
     assert get_state_calls == []
     for coro in coordinator.hass._scheduled_coroutines:
         coro.close()
+
+
+def test_device_failing_during_refresh_is_rechecked_alone(monkeypatch) -> None:
+    """A slow device that answers 000201 in the burst gets one solo retry."""
+    from custom_components.yolocal import coordinator as coordinator_module
+
+    coordinator = make_coordinator()
+    device = make_device(device_id=make_device_id("slow"), device_type="Thermostat")
+    coordinator._devices[device.device_id] = device
+    coordinator._states[device.device_id] = {"online": True, "state": {"mode": "heat"}}
+    monkeypatch.setattr(coordinator_module, "STATE_REFRESH_RECHECK_DELAY", 0)
+    calls = 0
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        if calls <= 3:
+            raise ApiError("000201", "Cannot connect to the device", "Thermostat.getState")
+        return {"state": {"mode": "cool"}}
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+    refreshed = asyncio.run(coordinator._async_update_data())
+
+    assert calls == 4
+    assert refreshed[device.device_id]["online"] is True
+    assert refreshed[device.device_id]["state"]["mode"] == "cool"
+
+
+def test_device_failing_recheck_is_marked_unavailable(monkeypatch) -> None:
+    """The solo retry is a single request; a second failure still counts."""
+    from custom_components.yolocal import coordinator as coordinator_module
+
+    coordinator = make_coordinator()
+    device = make_device(device_id=make_device_id("gone"), device_type="Outlet")
+    other = make_device(device_id=make_device_id("fine"), device_type="DoorSensor")
+    coordinator._devices = {device.device_id: device, other.device_id: other}
+    coordinator._states[device.device_id] = {"online": True, "state": {"state": "open"}}
+    monkeypatch.setattr(coordinator_module, "STATE_REFRESH_RECHECK_DELAY", 0)
+    calls: list[str] = []
+
+    async def get_state(target: Device) -> dict[str, object]:
+        calls.append(target.device_id)
+        if target.device_id == device.device_id:
+            raise ApiError("000201", "Cannot connect to the device", "Outlet.getState")
+        return {"state": {"battery": 4}}
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+    refreshed = asyncio.run(coordinator._async_update_data())
+
+    assert calls.count(device.device_id) == 4
+    assert calls.count(other.device_id) == 1
+    assert refreshed[device.device_id]["online"] is False

@@ -291,7 +291,7 @@ def test_async_update_data_marks_silent_device_offline_after_transient_device_un
 
     refreshed = asyncio.run(coordinator._async_update_data())
 
-    assert calls == 3
+    assert calls == 4  # three in the refresh, then one solo re-check
     assert refreshed[device.device_id]["online"] is False
     assert refreshed[device.device_id]["state"]["state"] == "open"
     assert YoLocalEntity(coordinator, device).available is False
@@ -439,7 +439,7 @@ def test_async_update_data_000201_marks_recent_outlet_offline(caplog) -> None:
 
     refreshed = asyncio.run(coordinator._async_update_data())
 
-    assert calls == 3
+    assert calls == 4  # three in the refresh, then one solo re-check
     assert refreshed[device.device_id] == coordinator._states[device.device_id]
     assert refreshed[device.device_id]["online"] is False
     assert refreshed[device.device_id]["state"]["state"] == "open"

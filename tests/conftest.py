@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
@@ -584,3 +586,11 @@ def _install_runtime_dependency_stubs() -> None:
 
 _install_homeassistant_stubs()
 _install_runtime_dependency_stubs()
+
+
+@pytest.fixture(autouse=True)
+def _no_state_refresh_recheck_pause(monkeypatch):
+    """Skip the real pause before the solo re-check of unreachable devices."""
+    from custom_components.yolocal import coordinator
+
+    monkeypatch.setattr(coordinator, "STATE_REFRESH_RECHECK_DELAY", 0)

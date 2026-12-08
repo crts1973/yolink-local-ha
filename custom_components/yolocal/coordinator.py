@@ -49,6 +49,11 @@ DEVICE_BUSY_RETRY_DELAY = 1.5
 # getState requests make it answer 000201 for them, so the periodic refresh
 # keeps only this many in flight.
 STATE_REFRESH_CONCURRENCY = 4
+# A device that answers slowly (one thermostat took up to 3.7 s) can still get
+# 000201 while other requests are in flight, yet answers when asked alone. Such
+# a device is asked once more, by itself, after this pause before it is marked
+# unavailable.
+STATE_REFRESH_RECHECK_DELAY = 2.0
 STALE_REPORT_AGE = timedelta(hours=12)
 MQTT_EVENT_MAX_DELAY = timedelta(minutes=30)
 SET_STATE_TRANSPORT_RETRY_DELAY = 2.0
@@ -688,6 +693,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         results = await asyncio.gather(
             *(refresh(device_id, device) for device_id, device in self._devices.items())
         )
+        results = await self._async_recheck_unreachable(results)
 
         refreshed_states = self._states.copy()
         for device_id, incoming_state, unreachable, authoritative in results:
@@ -753,10 +759,36 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._states = refreshed_states
         return refreshed_states.copy()
 
+    async def _async_recheck_unreachable(
+        self,
+        results: list[tuple[str, dict[str, Any] | None, bool, bool]],
+    ) -> list[tuple[str, dict[str, Any] | None, bool, bool]]:
+        """Ask each device that answered 000201 once more, alone."""
+        unreachable = [result[0] for result in results if result[2]]
+        if not unreachable:
+            return results
+        await asyncio.sleep(STATE_REFRESH_RECHECK_DELAY)
+        rechecked: dict[str, tuple[str, dict[str, Any] | None, bool, bool]] = {}
+        for device_id in unreachable:
+            device = self._devices.get(device_id)
+            if device is None:
+                continue
+            result = await self._async_refresh_device_state(
+                device_id, device, attempts=1
+            )
+            if not result[2]:
+                _LOGGER.debug(
+                    "getState for %s answered when asked alone after 000201",
+                    device.name,
+                )
+            rechecked[device_id] = result
+        return [rechecked.get(result[0], result) for result in results]
+
     async def _async_refresh_device_state(
         self,
         device_id: str,
         device: Device,
+        attempts: int | None = None,
     ) -> tuple[str, dict[str, Any] | None, bool, bool]:
         """Fetch one device state and return it with reliability flags.
 
@@ -765,7 +797,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         observable on the raw payload, never on the normalized one.
         """
         try:
-            state = await self._async_get_state_with_retry(device)
+            state = await (
+                self._async_get_state_with_retry(device)
+                if attempts is None
+                else self._async_get_state_with_retry(device, attempts=attempts)
+            )
             if state is None:
                 return device_id, None, True, False
         except Exception as err:
