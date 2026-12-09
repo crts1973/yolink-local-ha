@@ -594,3 +594,4 @@ def _no_state_refresh_recheck_pause(monkeypatch):
     from custom_components.yolocal import coordinator
 
     monkeypatch.setattr(coordinator, "STATE_REFRESH_RECHECK_DELAY", 0)
+    monkeypatch.setattr(coordinator, "STATE_REFRESH_SPACING", 0)

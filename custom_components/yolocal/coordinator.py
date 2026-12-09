@@ -46,9 +46,17 @@ TRANSIENT_DEVICE_UNREACHABLE = "000201"
 DEVICE_BUSY = "020104"
 DEVICE_BUSY_RETRY_DELAY = 1.5
 # The hub queries mains-powered devices live over LoRa; too many simultaneous
-# getState requests make it answer 000201 for them, so the periodic refresh
-# keeps only this many in flight.
+# getState requests make it answer 000201 for them. The first refresh, during
+# setup, keeps only this many in flight so setup stays quick.
 STATE_REFRESH_CONCURRENCY = 4
+# Later refreshes ask one device at a time, this many seconds apart, so they
+# leave room on the radio for other traffic (such as the cloud integration).
+# MQTT pushes changes as they happen, so the slower pass costs nothing visible.
+STATE_REFRESH_SPACING = 1.0
+# A device that answers 000201 in one refresh (even when asked again alone)
+# often answers in the next, so it keeps its last state until this many
+# refreshes in a row have failed.
+STATE_REFRESH_MISSES_BEFORE_UNAVAILABLE = 2
 # A device that answers slowly (one thermostat took up to 3.7 s) can still get
 # 000201 while other requests are in flight, yet answers when asked alone. Such
 # a device is asked once more, by itself, after this pause before it is marked
@@ -263,6 +271,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._contact_store_enabled = False
         self._logged_stale_offline_reports: dict[str, str] = {}
         self._thermostat_readbacks: dict[str, asyncio.Task[None] | Any] = {}
+        self._state_refresh_started = False
+        self._state_refresh_misses: dict[str, int] = {}
 
     @property
     def devices(self) -> dict[str, Device]:
@@ -682,22 +692,20 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         """Refresh device state from the hub and merge it into the cache."""
-        limit = asyncio.Semaphore(STATE_REFRESH_CONCURRENCY)
-
-        async def refresh(
-            device_id: str, device: Device
-        ) -> tuple[str, dict[str, Any] | None, bool, bool]:
-            async with limit:
-                return await self._async_refresh_device_state(device_id, device)
-
-        results = await asyncio.gather(
-            *(refresh(device_id, device) for device_id, device in self._devices.items())
-        )
+        if self._state_refresh_started:
+            results = await self._async_refresh_states_spaced()
+        else:
+            self._state_refresh_started = True
+            results = await self._async_refresh_states_concurrently()
         results = await self._async_recheck_unreachable(results)
 
         refreshed_states = self._states.copy()
         for device_id, incoming_state, unreachable, authoritative in results:
             current_state = refreshed_states.get(device_id, {})
+            if not unreachable:
+                self._state_refresh_misses.pop(device_id, None)
+            elif self._tolerate_refresh_miss(device_id, current_state):
+                continue
             if unreachable:
                 refreshed_states[device_id] = self._mark_unreachable(
                     device_id,
@@ -758,6 +766,56 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
         self._states = refreshed_states
         return refreshed_states.copy()
+
+    async def _async_refresh_states_concurrently(
+        self,
+    ) -> list[tuple[str, dict[str, Any] | None, bool, bool]]:
+        """Fetch every device state with a few requests in flight."""
+        limit = asyncio.Semaphore(STATE_REFRESH_CONCURRENCY)
+
+        async def refresh(
+            device_id: str, device: Device
+        ) -> tuple[str, dict[str, Any] | None, bool, bool]:
+            async with limit:
+                return await self._async_refresh_device_state(device_id, device)
+
+        return await asyncio.gather(
+            *(refresh(device_id, device) for device_id, device in self._devices.items())
+        )
+
+    async def _async_refresh_states_spaced(
+        self,
+    ) -> list[tuple[str, dict[str, Any] | None, bool, bool]]:
+        """Fetch every device state one at a time, with a pause between."""
+        results: list[tuple[str, dict[str, Any] | None, bool, bool]] = []
+        for index, (device_id, device) in enumerate(list(self._devices.items())):
+            if index:
+                await asyncio.sleep(STATE_REFRESH_SPACING)
+            if device_id not in self._devices:
+                continue
+            results.append(await self._async_refresh_device_state(device_id, device))
+        return results
+
+    def _tolerate_refresh_miss(
+        self, device_id: str, current_state: dict[str, Any]
+    ) -> bool:
+        """Return True when a 000201 refresh should keep the last state."""
+        misses = self._state_refresh_misses.get(device_id, 0) + 1
+        self._state_refresh_misses[device_id] = misses
+        if (
+            misses >= STATE_REFRESH_MISSES_BEFORE_UNAVAILABLE
+            or not current_state
+            or current_state.get("online") is False
+        ):
+            return False
+        device = self._devices.get(device_id)
+        _LOGGER.debug(
+            "Keeping last state of %s after 000201 (%d of %d before unavailable)",
+            device.name if device else device_id,
+            misses,
+            STATE_REFRESH_MISSES_BEFORE_UNAVAILABLE,
+        )
+        return True
 
     async def _async_recheck_unreachable(
         self,
@@ -1391,6 +1449,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     def _update_device_state(self, device_id: str, state: dict[str, Any]) -> None:
         """Store updated device state and notify listeners."""
         self._states[device_id] = state
+        if state.get("online") is not False:
+            self._state_refresh_misses.pop(device_id, None)
         self._record_th_measurements(device_id, state)
         self.async_set_updated_data(self._states.copy())
 

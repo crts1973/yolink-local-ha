@@ -831,8 +831,101 @@ def test_device_failing_recheck_is_marked_unavailable(monkeypatch) -> None:
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
+    asyncio.run(coordinator._async_update_data())
     refreshed = asyncio.run(coordinator._async_update_data())
 
-    assert calls.count(device.device_id) == 4
-    assert calls.count(other.device_id) == 1
+    assert calls.count(device.device_id) == 8  # 3 + 1 solo, in each of two refreshes
+    assert calls.count(other.device_id) == 2
+    assert refreshed[device.device_id]["online"] is False
+
+
+def test_later_refreshes_ask_one_device_at_a_time(monkeypatch) -> None:
+    """After setup, the refresh asks devices one by one with a pause between."""
+    from custom_components.yolocal import coordinator as coordinator_module
+
+    coordinator = make_coordinator()
+    devices = [
+        make_device(device_id=make_device_id(f"spaced{index}"), device_type="DoorSensor")
+        for index in range(5)
+    ]
+    coordinator._devices = {device.device_id: device for device in devices}
+    pauses: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def record_sleep(delay: float, *args: object) -> None:
+        pauses.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(coordinator_module, "STATE_REFRESH_SPACING", 0.75)
+
+    async def run_refreshes() -> int:
+        in_flight = 0
+        peak = 0
+
+        async def get_state(_device: Device) -> dict[str, object]:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await real_sleep(0)
+            in_flight -= 1
+            return {"state": {"battery": 4}}
+
+        coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+        await coordinator._async_update_data()  # setup refresh, concurrent
+        assert pauses == []
+        peak = 0
+        monkeypatch.setattr(coordinator_module.asyncio, "sleep", record_sleep)
+        try:
+            await coordinator._async_update_data()
+        finally:
+            monkeypatch.setattr(coordinator_module.asyncio, "sleep", real_sleep)
+        return peak
+
+    peak = asyncio.run(run_refreshes())
+
+    assert peak == 1
+    assert pauses == [0.75] * 4
+
+
+def test_one_failed_refresh_keeps_last_state_until_the_next(caplog) -> None:
+    """A device is unavailable only after two refreshes in a row fail."""
+    coordinator = make_coordinator()
+    device = make_device(device_id=make_device_id("flaky"), device_type="Outlet")
+    coordinator._devices = {device.device_id: device}
+    coordinator._states[device.device_id] = {"online": True, "state": {"state": "open"}}
+    replies = iter(["fail", "ok", "fail", "fail"])
+    current = {"reply": "fail"}
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        if current["reply"] == "fail":
+            raise ApiError("000201", "Cannot connect to the device", "Outlet.getState")
+        return {"state": {"state": "closed"}}
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    caplog.set_level(logging.WARNING, logger="custom_components.yolocal.coordinator")
+
+    seen = []
+    for reply in replies:
+        current["reply"] = reply
+        refreshed = asyncio.run(coordinator._async_update_data())
+        seen.append(refreshed[device.device_id]["online"] is not False)
+
+    # fail (kept), ok (resets the count), fail (kept), fail (unavailable)
+    assert seen == [True, True, True, False]
+    assert caplog.text.count("YoLink device unavailable:") == 1
+
+
+def test_device_without_known_state_is_unavailable_on_first_failure() -> None:
+    """With nothing to keep, a device that never answered is unavailable at once."""
+    coordinator = make_coordinator()
+    device = make_device(device_id=make_device_id("never"), device_type="Outlet")
+    coordinator._devices = {device.device_id: device}
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        raise ApiError("000201", "Cannot connect to the device", "Outlet.getState")
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+    refreshed = asyncio.run(coordinator._async_update_data())
+
     assert refreshed[device.device_id]["online"] is False

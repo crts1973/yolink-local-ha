@@ -289,9 +289,15 @@ def test_async_update_data_marks_silent_device_offline_after_transient_device_un
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
     caplog.set_level(logging.WARNING, logger="custom_components.yolocal.coordinator")
 
-    refreshed = asyncio.run(coordinator._async_update_data())
+    first = asyncio.run(coordinator._async_update_data())
 
     assert calls == 4  # three in the refresh, then one solo re-check
+    assert first[device.device_id]["online"] is True  # one failed refresh is tolerated
+    assert YoLocalEntity(coordinator, device).available is True
+
+    refreshed = asyncio.run(coordinator._async_update_data())
+
+    assert calls == 8
     assert refreshed[device.device_id]["online"] is False
     assert refreshed[device.device_id]["state"]["state"] == "open"
     assert YoLocalEntity(coordinator, device).available is False
@@ -437,9 +443,13 @@ def test_async_update_data_000201_marks_recent_outlet_offline(caplog) -> None:
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
     caplog.set_level(logging.WARNING, logger="custom_components.yolocal.coordinator")
 
+    asyncio.run(coordinator._async_update_data())
+    assert YoLocalEntity(coordinator, device).available is True
+    assert "YoLink device unavailable:" not in caplog.text
+
     refreshed = asyncio.run(coordinator._async_update_data())
 
-    assert calls == 4  # three in the refresh, then one solo re-check
+    assert calls == 8  # two refreshes of three tries plus one solo re-check
     assert refreshed[device.device_id] == coordinator._states[device.device_id]
     assert refreshed[device.device_id]["online"] is False
     assert refreshed[device.device_id]["state"]["state"] == "open"
@@ -550,6 +560,7 @@ def test_naive_report_time_does_not_abort_multi_device_refresh() -> None:
 
     coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
 
+    asyncio.run(coordinator._async_update_data())
     refreshed = asyncio.run(coordinator._async_update_data())
 
     assert refreshed[unreachable.device_id]["online"] is False

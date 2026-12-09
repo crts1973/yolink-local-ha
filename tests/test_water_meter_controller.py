@@ -187,6 +187,7 @@ def test_water_meter_controller_000201_forces_offline_until_new_report() -> None
         if isinstance(entity, YoLocalWaterMeterReadingSensor) and entity._key == "meter"
     )
     battery = YoLocalBatterySensor(coordinator, device)
+    asyncio.run(coordinator._async_update_data())
     refreshed = asyncio.run(coordinator._async_update_data())
     assert refreshed[device.device_id]["online"] is False
     assert meter.available is False
