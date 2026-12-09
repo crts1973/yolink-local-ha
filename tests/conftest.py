@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
@@ -406,11 +408,55 @@ def _install_homeassistant_stubs() -> None:
     valve.ValveDeviceClass = ValveDeviceClass
     valve.ValveEntityFeature = ValveEntityFeature
 
+    climate = ModuleType("homeassistant.components.climate")
+
+    class ClimateEntity:
+        # Home Assistant 2026.11+ temperature members.
+        native_current_temperature = None
+        native_target_temperature = None
+
+        async def async_remove(self) -> None:
+            return None
+
+    class ClimateEntityFeature:
+        TARGET_TEMPERATURE = 1
+        TARGET_TEMPERATURE_RANGE = 2
+        FAN_MODE = 8
+        PRESET_MODE = 16
+        TURN_OFF = 128
+        TURN_ON = 256
+
+    class HVACMode:
+        OFF = "off"
+        HEAT = "heat"
+        COOL = "cool"
+        HEAT_COOL = "heat_cool"
+        AUTO = "auto"
+
+    class HVACAction:
+        OFF = "off"
+        HEATING = "heating"
+        COOLING = "cooling"
+        IDLE = "idle"
+
+    climate.ClimateEntity = ClimateEntity
+    climate.ClimateEntityFeature = ClimateEntityFeature
+    climate.HVACMode = HVACMode
+    climate.HVACAction = HVACAction
+    climate.ATTR_TARGET_TEMP_HIGH = "target_temp_high"
+    climate.ATTR_TARGET_TEMP_LOW = "target_temp_low"
+    climate.FAN_AUTO = "auto"
+    climate.FAN_ON = "on"
+    climate.PRESET_ECO = "eco"
+    climate.PRESET_NONE = "none"
+
     const = ModuleType("homeassistant.const")
     const.PERCENTAGE = "%"
+    const.ATTR_TEMPERATURE = "temperature"
 
     class UnitOfTemperature:
         CELSIUS = "C"
+        FAHRENHEIT = "F"
 
     class UnitOfPower:
         WATT = "W"
@@ -450,6 +496,7 @@ def _install_homeassistant_stubs() -> None:
     sys.modules["homeassistant.components.switch"] = switch
     sys.modules["homeassistant.components.valve"] = valve
     sys.modules["homeassistant.components.button"] = button
+    sys.modules["homeassistant.components.climate"] = climate
     sys.modules["homeassistant.const"] = const
 
 
@@ -539,3 +586,12 @@ def _install_runtime_dependency_stubs() -> None:
 
 _install_homeassistant_stubs()
 _install_runtime_dependency_stubs()
+
+
+@pytest.fixture(autouse=True)
+def _no_state_refresh_recheck_pause(monkeypatch):
+    """Skip the real pause before the solo re-check of unreachable devices."""
+    from custom_components.yolocal import coordinator
+
+    monkeypatch.setattr(coordinator, "STATE_REFRESH_RECHECK_DELAY", 0)
+    monkeypatch.setattr(coordinator, "STATE_REFRESH_SPACING", 0)

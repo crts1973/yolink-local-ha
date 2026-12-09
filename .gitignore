@@ -211,3 +211,6 @@ __marimo__/
 
 # Local dashboard file (not part of the integration)
 security.yaml
+
+# Raw capture runs; curate sanitized files into captures/devices/<alias>/
+captures/yolink-payloads-*/

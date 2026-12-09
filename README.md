@@ -44,6 +44,7 @@ For devices with a Battery entity, an offline device reports 0% so it appears in
 | Outlet | Switch, Sensor | On/off state, power | YS6614-UC
 | TempSensor | Sensor | Temperature, battery | YS8004-UC
 | THSensor | Sensor | Temperature, humidity, battery | YS8003-UC, YS8005-UC, YS8007-UC
+| Thermostat | Climate | Off/heat/cool/auto, heat and cool setpoints, fan auto/on, eco preset (not yet captured), temperature, humidity, running state | YS4004-UC
 | TiltSensor | Binary Sensor | Open/closed state, battery | YS7706-UC
 | WaterMeterController | Valve, Binary Sensor, Sensor | Valve control, water flow, alarms, meter and usage readings, battery | YS5009-UC
 

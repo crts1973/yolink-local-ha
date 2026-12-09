@@ -31,6 +31,7 @@ PLATFORMS: list[str] = [
     "siren",
     "valve",
     "button",
+    "climate",
 ]
 
 # Garage door controllers only pulse their relay. They get a toggle button;
@@ -38,3 +39,6 @@ PLATFORMS: list[str] = [
 # Assistant (for example a template cover). Finger (YS4908) is not enabled:
 # no captures confirm its behavior yet.
 GARAGE_DOOR_DEVICE_TYPES = frozenset({"GarageDoor"})
+
+# Thermostats (for example YS4004-UC) get a climate entity.
+THERMOSTAT_DEVICE_TYPES = frozenset({"Thermostat"})
