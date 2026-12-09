@@ -74,6 +74,8 @@ Outlet `Power` is derived from the local API `power` field, which reports deciwa
 
 GarageDoor controllers only pulse the opener's relay and report no door position, and the local API doesn't report which sensor is paired with them in the YoLink app. So the integration exposes a `Toggle` button: each press sends one `GarageDoor.toggle`, which is never retried, and a press while one is still being sent is ignored. A pulse can start, stop or reverse the door depending on the opener, so anything built on this button, such as a cover combined with a door sensor, has to make sure it never sends a second pulse before the sensor has reported the result of the first.
 
+Thermostats (YS4004-UC) take one command at a time: a thermostat still applying a change answers `020104` ("Device is busy"), so commands to the same thermostat are queued, and a busy reply is retried for up to about 7.5 seconds before the action fails. When the setpoint is clicked several times in a row, only the newest queued value is sent. A single target temperature goes to the heating setpoint in heat mode and the cooling setpoint in cool mode, using the mode in force when the command is sent, so it follows a mode change queued just before it. The thermostat's `setState` reports can still show the state from before the change, so the integration reads the thermostat back instead of applying them. Turning a thermostat on returns it to the last mode it had (heat, cool or auto), or auto if none has been seen since Home Assistant started. Temperatures are handled in Celsius in 0.5 degree steps, as the device stores them; in Fahrenheit the setpoint moves in whole degrees.
+
 WaterMeterController meter and usage readings are shown in liters. Recent usage duration is shown in minutes.
 
 The THSensor `Continuous alert interval` diagnostic (previously named `Reporting interval`) controls repeated alerts. The separate `Record interval` diagnostic shows the configured sampling interval, in minutes, when the device supplies it. Existing alert-interval entity IDs are preserved.
@@ -154,10 +156,12 @@ To add, remove, or change the secondary address later, use **Settings -> Devices
 ## How It Works
 
 - **Device Discovery**: On startup, the integration queries the hub for all connected devices, then repeats every minute so newly paired devices appear without a restart. When the hub reports a device the integration has never seen, that event triggers a discovery pass immediately, subject to a ten second minimum spacing so a burst of queued reports cannot poll in a loop.
-- **Initial State**: Each device's current state is fetched via HTTP
+- **Initial State**: Each device's current state is fetched via HTTP, with at most four requests in flight so setup stays quick without overloading the hub.
+- **Periodic polling**: Every 5 minutes the integration reads each device's state again over HTTP, one device at a time and one second apart, to leave radio time for other traffic. MQTT still delivers changes as they happen, so the slower pass is not visible.
+- **Unreachable devices**: When the hub answers `000201` ("Cannot connect to the device") for a device during a poll, that device is asked once more on its own a couple of seconds later. If it still does not answer, it keeps its last state, and it becomes unavailable only when the next poll, 5 minutes later, fails too. A device that has never answered since startup becomes unavailable at once. Other failures, such as a timeout, leave the device as it was. This is separate from the 12-hour offline timeout described above.
 - **Real-time Updates**: MQTT subscription receives instant state changes (door opens, temperature changes, etc.)
 - **Dual-host resilience**: When both hub addresses are configured, the integration keeps independent MQTT subscriptions to both interfaces and deduplicates copies of the same event for five minutes. Separate reports with identical sensor values are still processed, using the message ID (or packet timestamp when no ID is supplied) to distinguish them. HTTP reads can fail over between configured addresses.
-- **Commands**: Lock/unlock, on/off, and other commands are sent via HTTP
+- **Commands**: Lock/unlock, on/off, and other commands are sent via HTTP. A command the device rejects as busy (`020104`) is retried for up to about 7.5 seconds, since a busy device applied nothing; a `000201` reply is retried up to three times before the device is marked offline.
 
 ### Temperature and humidity recordings
 
@@ -322,6 +326,7 @@ Check the Home Assistant logs for import errors. The integration requires `paho-
 - Check that HTTP (port 1080) and MQTT (port 18080) are enabled on the hub
 - Ensure devices have been migrated to the Local Network in the YoLink app
 - If using both Ethernet and Wi-Fi, verify both configured addresses belong to the same hub and both ports are reachable on each address
+- A device the hub cannot reach (`000201` in the log) becomes unavailable after two polls in a row fail (5 to 10 minutes after it stops answering), so a device that misses a single poll keeps its last state. Set the integration's log level to debug to see each missed poll.
 
 ### State updates are delayed
 
