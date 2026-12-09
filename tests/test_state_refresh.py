@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from yolink_test_helpers import make_coordinator, make_device, make_device_id
 
+from custom_components.yolocal import coordinator as coordinator_module
 from custom_components.yolocal.api.client import ApiError
 from custom_components.yolocal.api.device import Device
 from custom_components.yolocal.api.mqtt import DeviceEvent
@@ -928,4 +929,59 @@ def test_device_without_known_state_is_unavailable_on_first_failure() -> None:
 
     refreshed = asyncio.run(coordinator._async_update_data())
 
+    assert refreshed[device.device_id]["online"] is False
+
+
+def test_other_refresh_failures_do_not_reset_the_000201_count(monkeypatch) -> None:
+    """A timeout between two 000201 refreshes is not proof the device answered."""
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", no_sleep)
+    coordinator = make_coordinator()
+    device = make_device(device_id=make_device_id("flaky"), device_type="Outlet")
+    coordinator._devices = {device.device_id: device}
+    coordinator._states[device.device_id] = {"online": True, "state": {"state": "open"}}
+    current = {"reply": "fail"}
+
+    async def get_state(_device: Device) -> dict[str, object]:
+        if current["reply"] == "timeout":
+            raise TimeoutError
+        raise ApiError("000201", "Cannot connect to the device", "Outlet.getState")
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+
+    seen = []
+    for reply in ("fail", "timeout", "fail"):
+        current["reply"] = reply
+        refreshed = asyncio.run(coordinator._async_update_data())
+        seen.append(refreshed[device.device_id]["online"] is not False)
+
+    assert seen == [True, True, False]
+
+
+def test_device_already_offline_is_not_rechecked(monkeypatch) -> None:
+    """A device marked offline gets no solo retry on every later refresh."""
+    monkeypatch.setattr(coordinator_module, "STATE_REFRESH_RECHECK_DELAY", 0)
+    coordinator = make_coordinator()
+    device = make_device(device_id=make_device_id("dead"), device_type="Outlet")
+    coordinator._devices = {device.device_id: device}
+    coordinator._states[device.device_id] = {"online": False, "state": {"state": "open"}}
+    calls: list[str] = []
+
+    async def get_state(target: Device) -> dict[str, object]:
+        calls.append(target.device_id)
+        raise ApiError("000201", "Cannot connect to the device", "Outlet.getState")
+
+    coordinator._client = SimpleNamespace(get_state=get_state, host="127.0.0.1")
+    coordinator._state_refresh_started = True
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", no_sleep)
+    refreshed = asyncio.run(coordinator._async_update_data())
+
+    assert calls == [device.device_id] * 3  # the normal three attempts, no solo retry
     assert refreshed[device.device_id]["online"] is False

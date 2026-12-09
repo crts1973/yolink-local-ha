@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from time import monotonic
@@ -45,6 +45,9 @@ TRANSIENT_DEVICE_UNREACHABLE = "000201"
 # one (seen from thermostats). Nothing was applied, so a retry is safe.
 DEVICE_BUSY = "020104"
 DEVICE_BUSY_RETRY_DELAY = 1.5
+# A thermostat can stay busy for several seconds after accepting a change, so
+# writes retry busy replies for up to this many times DEVICE_BUSY_RETRY_DELAY.
+DEVICE_BUSY_MAX_RETRIES = 5
 # The hub queries mains-powered devices live over LoRa; too many simultaneous
 # getState requests make it answer 000201 for them. The first refresh, during
 # setup, keeps only this many in flight so setup stays quick.
@@ -68,6 +71,9 @@ SET_STATE_TRANSPORT_RETRY_DELAY = 2.0
 # Reading a thermostat back while the hub is still applying a setState fails
 # with 020104, so the readback after a setState echo waits briefly.
 THERMOSTAT_READBACK_DELAY = 1.5
+# A setState echo arriving this soon after a successful post-command read needs
+# no readback of its own: getState replies were always current.
+THERMOSTAT_CONFIRMED_WINDOW = 5.0
 DEVICE_DISCOVERY_MIN_SPACING = timedelta(seconds=10)
 HUB_HEALTH_FAILURE_THRESHOLD = 2
 MQTT_DUPLICATE_WINDOW = 300.0
@@ -271,6 +277,7 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._contact_store_enabled = False
         self._logged_stale_offline_reports: dict[str, str] = {}
         self._thermostat_readbacks: dict[str, asyncio.Task[None] | Any] = {}
+        self._thermostat_confirmed_at: dict[str, float] = {}
         self._state_refresh_started = False
         self._state_refresh_misses: dict[str, int] = {}
 
@@ -702,9 +709,11 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         refreshed_states = self._states.copy()
         for device_id, incoming_state, unreachable, authoritative in results:
             current_state = refreshed_states.get(device_id, {})
-            if not unreachable:
+            if incoming_state is not None:
                 self._state_refresh_misses.pop(device_id, None)
-            elif self._tolerate_refresh_miss(device_id, current_state):
+            elif unreachable and self._tolerate_refresh_miss(device_id, current_state):
+                # Other failures (timeouts, API errors) keep the last state and
+                # leave the count alone: they prove neither contact nor absence.
                 continue
             if unreachable:
                 refreshed_states[device_id] = self._mark_unreachable(
@@ -822,7 +831,12 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         results: list[tuple[str, dict[str, Any] | None, bool, bool]],
     ) -> list[tuple[str, dict[str, Any] | None, bool, bool]]:
         """Ask each device that answered 000201 once more, alone."""
-        unreachable = [result[0] for result in results if result[2]]
+        # A device already marked offline gets nothing from a solo retry.
+        unreachable = [
+            result[0]
+            for result in results
+            if result[2] and self._states.get(result[0], {}).get("online") is not False
+        ]
         if not unreachable:
             return results
         await asyncio.sleep(STATE_REFRESH_RECHECK_DELAY)
@@ -948,16 +962,36 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         attempts: int = 3,
     ) -> dict[str, Any]:
         """Set device state, retrying transient hub-to-device failures."""
-        for attempt in range(1, attempts + 1):
+        return await self._async_write_with_retry(
+            device, lambda: self._client.set_state(device, params), attempts
+        )
+
+    async def _async_write_with_retry(
+        self,
+        device: Device,
+        send: Callable[[], Awaitable[dict[str, Any]]],
+        attempts: int = 3,
+    ) -> dict[str, Any]:
+        """Send a write, retrying busy replies and transient 000201 failures.
+
+        A busy device applied nothing, so busy replies are retried on their own
+        budget (DEVICE_BUSY_MAX_RETRIES), long enough to outlast a thermostat
+        still applying the previous change.
+        """
+        busy_retries = 0
+        attempt = 1
+        while True:
             try:
-                return await self._client.set_state(device, params)
+                return await send()
             except ApiError as err:
-                if err.code == DEVICE_BUSY and attempt < attempts:
+                if err.code == DEVICE_BUSY and busy_retries < DEVICE_BUSY_MAX_RETRIES:
+                    busy_retries += 1
                     await asyncio.sleep(DEVICE_BUSY_RETRY_DELAY)
                     continue
                 if err.code != TRANSIENT_DEVICE_UNREACHABLE:
                     raise
                 if attempt < attempts:
+                    attempt += 1
                     await asyncio.sleep(1)
                     continue
                 self._update_device_state(
@@ -965,7 +999,6 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     {**self._states.get(device.device_id, {}), "online": False},
                 )
                 raise
-        raise RuntimeError("Failed to set device state")
 
     async def _async_send_command_with_transport_recovery(
         self,
@@ -1288,6 +1321,14 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     {**self._states.get(device.device_id, {}), "online": True},
                 ),
             )
+        confirmed_at = self._thermostat_confirmed_at.get(device.device_id)
+        if (
+            confirmed_at is not None
+            and monotonic() - confirmed_at < THERMOSTAT_CONFIRMED_WINDOW
+        ):
+            # The command's own read already returned the new state; another
+            # getState now would only compete with the next queued command.
+            return
         self._schedule_thermostat_readback(device)
 
     def _schedule_thermostat_readback(self, device: Device) -> None:
@@ -1299,6 +1340,17 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._async_thermostat_readback(device),
             f"{DOMAIN} thermostat readback {device.device_id}",
         )
+
+    def _confirm_thermostat_command(self, device_id: str) -> None:
+        """Note that a command's own read returned current state.
+
+        The echo of the same command, whether it already arrived or is still on
+        its way, then needs no delayed readback.
+        """
+        self._thermostat_confirmed_at[device_id] = monotonic()
+        pending = self._thermostat_readbacks.pop(device_id, None)
+        if pending is not None and not pending.done():
+            pending.cancel()
 
     async def _async_thermostat_readback(self, device: Device) -> None:
         """Refresh a thermostat shortly after the hub applied a setState."""
@@ -2012,15 +2064,18 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     async def async_call_method(
         self, device_id: str, method: str, params: dict[str, Any]
     ) -> dict[str, Any]:
-        """Call an idempotent device method once, then refresh its state.
+        """Call an idempotent device method, then refresh its state.
 
-        Unlike ``async_send_command`` this is not retried, so use it only for
-        methods outside ``setState`` (for example ``Thermostat.setECO``).
+        Use it for methods outside ``setState`` (for example
+        ``Thermostat.setECO``). Busy and 000201 replies are retried like
+        ``setState``; there is no transport-error recovery.
         """
         device = self._devices.get(device_id)
         if not device:
             raise ValueError(f"Unknown device: {device_id}")
-        result = await self._client.call_method(device, method, params)
+        result = await self._async_write_with_retry(
+            device, lambda: self._client.call_method(device, method, params)
+        )
         await self._async_refresh_after_command(device)
         return result
 
@@ -2046,6 +2101,8 @@ class YoLocalCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     device.device_id,
                     self._merge_command_http_state(device.device_id, normalized_state),
                 )
+                if thermostat and defer_when_busy:
+                    self._confirm_thermostat_command(device.device_id)
         except ApiError as err:
             if err.code != DEVICE_BUSY:
                 _LOGGER.warning(

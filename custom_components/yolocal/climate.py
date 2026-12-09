@@ -28,7 +28,7 @@ from homeassistant.components.climate import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .api import ApiError
@@ -115,6 +115,10 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         # with 000201 or 020104, so commands go out one at a time.
         self._command_lock = asyncio.Lock()
         self._setpoint_request = 0
+        # The newest queued request for each setpoint key (lowTemp, highTemp).
+        self._newest_setpoint: dict[str, int] = {}
+        # The mode to return to on turn_on; auto until one has been seen.
+        self._last_active_mode = HVACMode.AUTO
 
     async def _async_send(
         self,
@@ -126,14 +130,24 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         """Send one command at a time, dropping setpoints already superseded.
 
         Clicking a setpoint up several times queues one request per click; only
-        the newest still waiting is worth sending.
+        the newest still waiting is worth sending. A setpoint is superseded only
+        by a newer request for the same key, so a queued heating change is not
+        lost to a later cooling change.
         """
         if setpoint:
             self._setpoint_request += 1
             request = self._setpoint_request
+            for key in params:
+                self._newest_setpoint[key] = request
         async with self._command_lock:
-            if setpoint and request != self._setpoint_request:
-                return
+            if setpoint:
+                params = {
+                    key: value
+                    for key, value in params.items()
+                    if self._newest_setpoint.get(key) == request
+                }
+                if not params:
+                    return
             try:
                 if method is None:
                     await self.coordinator.async_send_command(
@@ -173,8 +187,15 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
 
     @property
     def hvac_mode(self) -> HVACMode | None:
-        """Return the current HVAC mode."""
-        return YOLINK_TO_HVAC_MODE.get(self._yolink_mode)
+        """Return the current HVAC mode, remembering the last one that was on."""
+        return self._remember_active_mode()
+
+    def _remember_active_mode(self) -> HVACMode | None:
+        """Return the current mode and keep the last non-off one for turn_on."""
+        mode = YOLINK_TO_HVAC_MODE.get(self._yolink_mode)
+        if mode is not None and mode != HVACMode.OFF:
+            self._last_active_mode = mode
+        return mode
 
     @property
     def hvac_action(self) -> HVACAction | None:
@@ -254,12 +275,16 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         """Set the HVAC mode."""
         value = HVAC_MODE_TO_YOLINK.get(hvac_mode)
         if value is None:
-            raise ValueError(f"Unsupported HVAC mode: {hvac_mode}")
+            raise ServiceValidationError(f"Unsupported HVAC mode: {hvac_mode}")
         await self._async_send({"mode": value})
 
     async def async_turn_on(self) -> None:
-        """Turn the thermostat on in auto mode."""
-        await self.async_set_hvac_mode(HVACMode.AUTO)
+        """Turn the thermostat back on in the mode it had before it was off.
+
+        Falls back to auto when no other mode has been seen since startup.
+        """
+        self._remember_active_mode()
+        await self.async_set_hvac_mode(self._last_active_mode)
 
     async def async_turn_off(self) -> None:
         """Turn the thermostat off."""
@@ -268,13 +293,13 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """Set the fan mode."""
         if fan_mode not in self._attr_fan_modes:
-            raise ValueError(f"Unsupported fan mode: {fan_mode}")
+            raise ServiceValidationError(f"Unsupported fan mode: {fan_mode}")
         await self._async_send({"fan": fan_mode})
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Turn eco mode on or off."""
         if preset_mode not in self._attr_preset_modes:
-            raise ValueError(f"Unsupported preset: {preset_mode}")
+            raise ServiceValidationError(f"Unsupported preset: {preset_mode}")
         await self._async_send(
             {"mode": "on" if preset_mode == PRESET_ECO else "off"}, method="setECO"
         )
@@ -295,8 +320,13 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
                 params["highTemp"] = _device_setpoint(single)
             elif mode == "heat":
                 params["lowTemp"] = _device_setpoint(single)
+            elif mode == "off":
+                raise ServiceValidationError(
+                    f"{self._device.name} is off; choose heat or cool to set "
+                    "a target temperature"
+                )
             else:
-                raise ValueError(
+                raise ServiceValidationError(
                     "Set a low and high target temperature in auto mode"
                 )
         if "hvac_mode" in kwargs and kwargs["hvac_mode"] is not None:

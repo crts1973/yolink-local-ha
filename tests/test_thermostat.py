@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from yolink_test_helpers import make_coordinator, make_device, make_device_id
 
 from custom_components.yolocal import coordinator as coordinator_module
@@ -184,8 +184,18 @@ def test_single_temperature_rejected_in_auto() -> None:
     coordinator._states[device.device_id] = _thermostat_state()
     calls = _record_writes(coordinator, _thermostat_state())
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ServiceValidationError, match="auto mode"):
         asyncio.run(entity.async_set_temperature(temperature=22))
+    assert calls == []
+
+
+def test_single_temperature_rejected_when_off_with_a_clear_message() -> None:
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    calls = _record_writes(coordinator, _thermostat_state())
+
+    with pytest.raises(ServiceValidationError, match="is off"):
+        asyncio.run(entity.async_set_temperature(temperature=22, hvac_mode="off"))
     assert calls == []
 
 
@@ -545,3 +555,147 @@ def test_busy_after_command_defers_once_without_warning(monkeypatch, caplog) -> 
     assert reads == 4
     assert coordinator._thermostat_readbacks[device.device_id] is readback
     assert "Failed to refresh state" not in caplog.text
+
+
+def test_eco_preset_is_retried_while_thermostat_is_busy(monkeypatch) -> None:
+    """setECO right after another change waits out a busy thermostat."""
+    from custom_components.yolocal.api.client import ApiError
+
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    monkeypatch.setattr(coordinator_module, "DEVICE_BUSY_RETRY_DELAY", 0)
+    calls: list[str] = []
+
+    async def call_method(_device: Device, method: str, params=None):
+        calls.append(method)
+        if calls.count(method) <= 2:
+            raise ApiError("020104", "Device is busy, try again later.", "Thermostat.setECO")
+        return {}
+
+    async def get_state(_device: Device):
+        calls.append("getState")
+        return _thermostat_state(mode="heat")
+
+    coordinator._client = SimpleNamespace(call_method=call_method, get_state=get_state)
+    asyncio.run(entity.async_set_preset_mode("eco"))
+
+    assert calls == ["setECO", "setECO", "setECO", "getState"]
+
+
+def test_set_state_outlasts_a_thermostat_busy_for_several_seconds(monkeypatch) -> None:
+    """Busy replies get their own retry budget, longer than the 000201 one."""
+    from custom_components.yolocal.api.client import ApiError
+
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    monkeypatch.setattr(coordinator_module, "DEVICE_BUSY_RETRY_DELAY", 0)
+    sets = 0
+
+    async def set_state(_device: Device, params: dict[str, object]):
+        nonlocal sets
+        sets += 1
+        if sets <= coordinator_module.DEVICE_BUSY_MAX_RETRIES:
+            raise ApiError("020104", "Device is busy, try again later.", "Thermostat.setState")
+        return {}
+
+    async def get_state(_device: Device):
+        return _thermostat_state(mode="heat", lowTemp=21.0)
+
+    coordinator._client = SimpleNamespace(set_state=set_state, get_state=get_state)
+    asyncio.run(entity.async_set_temperature(temperature=21))
+
+    assert sets == coordinator_module.DEVICE_BUSY_MAX_RETRIES + 1
+    assert entity.native_target_temperature == 21.0
+
+
+def test_queued_setpoint_is_superseded_only_for_the_same_key() -> None:
+    """A newer heating setpoint drops only the older heating part of the queue."""
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="auto")
+    sent, gate, peak = _gated_client(coordinator, _thermostat_state(mode="auto"))
+
+    async def change_quickly() -> None:
+        tasks = [
+            asyncio.create_task(entity.async_set_fan_mode("on")),
+            asyncio.create_task(
+                entity.async_set_temperature(target_temp_low=20, target_temp_high=26)
+            ),
+            asyncio.create_task(entity.async_set_temperature(target_temp_low=21)),
+        ]
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate.set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(change_quickly())
+
+    assert sent == [{"fan": "on"}, {"highTemp": 26.0}, {"lowTemp": 21.0}]
+    assert peak() == 1
+
+
+@pytest.mark.parametrize("previous", ["heat", "cool", "auto"])
+def test_turn_on_returns_to_the_mode_used_before_off(previous: str) -> None:
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode=previous)
+    assert entity.hvac_mode == previous
+    coordinator._states[device.device_id] = _thermostat_state(mode="off")
+    calls = _record_writes(coordinator, _thermostat_state(mode=previous))
+
+    asyncio.run(entity.async_turn_on())
+
+    assert calls[0] == ("setState", {"mode": previous})
+
+
+def test_turn_on_falls_back_to_auto_when_never_seen_on() -> None:
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="off")
+    calls = _record_writes(coordinator, _thermostat_state())
+
+    asyncio.run(entity.async_turn_on())
+
+    assert calls[0] == ("setState", {"mode": "auto"})
+
+
+def test_echo_after_a_confirmed_command_needs_no_readback() -> None:
+    """The command's own read already has the new state; the echo adds nothing."""
+    coordinator, device, entity = _replay_thermostat()
+    calls = _record_writes(coordinator, _captured_event("mqtt_0013.json").data)
+
+    asyncio.run(entity.async_set_fan_mode("on"))
+    coordinator._on_device_event(_captured_event("mqtt_0012.json", offset_ms=1))
+
+    assert calls == [("setState", {"fan": "on"}), ("getState", None)]
+    assert device.device_id not in coordinator._thermostat_readbacks
+    assert entity.fan_mode == "on"
+
+
+def test_confirmed_command_cancels_a_readback_its_echo_scheduled() -> None:
+    """When the echo beats the command's read, that read cancels its readback."""
+    coordinator, device, entity = _replay_thermostat()
+    cancelled: list[bool] = []
+
+    def track(coro, _name):
+        coro.close()
+        return SimpleNamespace(
+            done=lambda: False, cancel=lambda: cancelled.append(True)
+        )
+
+    coordinator.hass.async_create_background_task = track
+    coordinator._on_device_event(_captured_event("mqtt_0012.json"))
+    assert device.device_id in coordinator._thermostat_readbacks
+
+    _record_writes(coordinator, _captured_event("mqtt_0013.json").data)
+    asyncio.run(entity.async_set_fan_mode("on"))
+
+    assert cancelled == [True]
+    assert device.device_id not in coordinator._thermostat_readbacks
+
+
+def test_echo_from_another_source_is_still_read_back() -> None:
+    """Without a recent confirmed command, an echo still gets its readback."""
+    coordinator, device, _ = _replay_thermostat()
+    coordinator._on_device_event(_captured_event("mqtt_0012.json"))
+
+    assert device.device_id in coordinator._thermostat_readbacks
+    for task in coordinator.hass._scheduled_coroutines:
+        task.close()
