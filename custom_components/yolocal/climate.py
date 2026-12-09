@@ -10,6 +10,7 @@ setpoint.
 from __future__ import annotations
 
 import asyncio
+from time import monotonic
 from typing import Any, ClassVar
 
 import aiohttp
@@ -49,6 +50,13 @@ YOLINK_TO_HVAC_ACTION = {
     "cool": HVACAction.COOLING,
     "idle": HVACAction.IDLE,
 }
+
+# Queue placeholder for a single setpoint whose key (lowTemp or highTemp)
+# depends on the mode in force when the command is sent, not when it is queued.
+ACTIVE_SETPOINT = "activeSetpoint"
+# How long a mode this entity sent is trusted over the reported mode, which can
+# lag while the thermostat is busy applying it.
+COMMANDED_MODE_TTL = 30.0
 
 BASE_FEATURES = (
     ClimateEntityFeature.FAN_MODE
@@ -117,6 +125,11 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         self._setpoint_request = 0
         # The newest queued request for each setpoint key (lowTemp, highTemp).
         self._newest_setpoint: dict[str, int] = {}
+        # Bumped for each queued mode change; setpoints queued on either side
+        # of one never supersede each other.
+        self._mode_epoch = 0
+        # The last mode this entity sent and when (monotonic seconds).
+        self._commanded_mode: tuple[str, float] | None = None
         # The mode to return to on turn_on; auto until one has been seen.
         self._last_active_mode = HVACMode.AUTO
 
@@ -134,25 +147,34 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         by a newer request for the same key, so a queued heating change is not
         lost to a later cooling change.
         """
+        if "mode" in params and method is None:
+            self._mode_epoch += 1
         if setpoint:
             self._setpoint_request += 1
             request = self._setpoint_request
+            epoch = self._mode_epoch
             for key in params:
-                self._newest_setpoint[key] = request
+                self._newest_setpoint[f"{key}@{epoch}"] = request
         async with self._command_lock:
             if setpoint:
                 params = {
                     key: value
                     for key, value in params.items()
-                    if self._newest_setpoint.get(key) == request
+                    if self._newest_setpoint.get(f"{key}@{epoch}") == request
                 }
                 if not params:
                     return
+            if ACTIVE_SETPOINT in params:
+                params = dict(params)
+                value = params.pop(ACTIVE_SETPOINT)
+                params[self._active_setpoint_key(self._effective_mode())] = value
             try:
                 if method is None:
                     await self.coordinator.async_send_command(
                         self._device.device_id, params
                     )
+                    if "mode" in params:
+                        self._commanded_mode = (params["mode"], monotonic())
                 else:
                     await self.coordinator.async_call_method(
                         self._device.device_id, method, params
@@ -166,6 +188,36 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
                 raise HomeAssistantError(
                     f"Could not reach the YoLink hub to change {self._device.name}"
                 ) from err
+
+    def _effective_mode(self) -> Any:
+        """Return the mode a setpoint applies to right now.
+
+        A mode this entity just sent wins over the reported one, which can
+        still show the old mode while the thermostat is busy applying it.
+        """
+        reported = self._yolink_mode
+        if self._commanded_mode is not None:
+            mode, sent_at = self._commanded_mode
+            if mode == reported or monotonic() - sent_at > COMMANDED_MODE_TTL:
+                self._commanded_mode = None
+            else:
+                return mode
+        return reported
+
+    def _active_setpoint_key(self, mode: Any) -> str:
+        """Return the setpoint a single target temperature sets in this mode."""
+        if mode == "cool":
+            return "highTemp"
+        if mode == "heat":
+            return "lowTemp"
+        if mode == "off":
+            raise ServiceValidationError(
+                f"{self._device.name} is off; choose heat or cool to set "
+                "a target temperature"
+            )
+        raise ServiceValidationError(
+            "Set a low and high target temperature in auto mode"
+        )
 
     @property
     def target_temperature_step(self) -> float:
@@ -315,20 +367,15 @@ class YoLocalThermostat(YoLocalEntity, ClimateEntity):
         if high is not None:
             params["highTemp"] = _device_setpoint(high)
         if single is not None:
-            mode = HVAC_MODE_TO_YOLINK.get(kwargs.get("hvac_mode")) or self._yolink_mode
-            if mode == "cool":
-                params["highTemp"] = _device_setpoint(single)
-            elif mode == "heat":
-                params["lowTemp"] = _device_setpoint(single)
-            elif mode == "off":
-                raise ServiceValidationError(
-                    f"{self._device.name} is off; choose heat or cool to set "
-                    "a target temperature"
-                )
+            requested = HVAC_MODE_TO_YOLINK.get(kwargs.get("hvac_mode"))
+            if requested is not None:
+                params[self._active_setpoint_key(requested)] = _device_setpoint(single)
             else:
-                raise ServiceValidationError(
-                    "Set a low and high target temperature in auto mode"
-                )
+                # Fail fast on an obviously wrong mode, but pick the key when
+                # the command is sent: a mode change queued ahead of it may
+                # not have been applied yet.
+                self._active_setpoint_key(self._effective_mode())
+                params[ACTIVE_SETPOINT] = _device_setpoint(single)
         if "hvac_mode" in kwargs and kwargs["hvac_mode"] is not None:
             value = HVAC_MODE_TO_YOLINK.get(kwargs["hvac_mode"])
             if value is not None:

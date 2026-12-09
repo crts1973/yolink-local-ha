@@ -502,7 +502,9 @@ def test_queued_mode_and_fan_changes_are_all_sent_in_order() -> None:
 
     asyncio.run(change_quickly())
 
-    assert sent == [{"mode": "cool"}, {"fan": "on"}, {"lowTemp": 24.0}]
+    # The setpoint was queued while the thermostat reported heat, but it is
+    # sent after the switch to cool, so it sets the cooling setpoint.
+    assert sent == [{"mode": "cool"}, {"fan": "on"}, {"highTemp": 24.0}]
     assert peak() == 1
 
 
@@ -699,3 +701,78 @@ def test_echo_from_another_source_is_still_read_back() -> None:
     assert device.device_id in coordinator._thermostat_readbacks
     for task in coordinator.hass._scheduled_coroutines:
         task.close()
+
+
+def test_setpoint_queued_behind_a_mode_change_follows_the_new_mode() -> None:
+    """Live case: heat queued, then 73 F, while the thermostat still read cool.
+
+    The readback here keeps reporting cool, as a busy thermostat can, so the
+    mode the entity just sent decides which setpoint the value goes to.
+    """
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="cool")
+    sent, gate, _ = _gated_client(coordinator, _thermostat_state(mode="cool"))
+
+    async def change_quickly() -> None:
+        tasks = [
+            asyncio.create_task(entity.async_set_hvac_mode("heat")),
+            asyncio.create_task(entity.async_set_temperature(temperature=22.8)),
+        ]
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate.set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(change_quickly())
+
+    assert sent == [{"mode": "heat"}, {"lowTemp": 23.0}]
+
+
+def test_setpoints_on_either_side_of_a_mode_change_are_both_sent() -> None:
+    """A heating setpoint queued before a switch to cool is not superseded."""
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    sent, gate, _ = _gated_client(coordinator, _thermostat_state(mode="heat"))
+
+    async def change_quickly() -> None:
+        tasks = [
+            asyncio.create_task(entity.async_set_fan_mode("on")),
+            asyncio.create_task(entity.async_set_temperature(temperature=21)),
+            asyncio.create_task(entity.async_set_hvac_mode("cool")),
+            asyncio.create_task(entity.async_set_temperature(temperature=24)),
+        ]
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate.set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(change_quickly())
+
+    assert sent == [
+        {"fan": "on"},
+        {"lowTemp": 21.0},
+        {"mode": "cool"},
+        {"highTemp": 24.0},
+    ]
+
+
+def test_sent_mode_stops_counting_once_reported_or_expired(monkeypatch) -> None:
+    """The reported mode decides again after it confirms the change or the TTL."""
+    from custom_components.yolocal import climate as climate_module
+
+    coordinator, device, entity = _make_thermostat()
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    now = [1000.0]
+    monkeypatch.setattr(climate_module, "monotonic", lambda: now[0])
+
+    entity._commanded_mode = ("cool", now[0])
+    assert entity._effective_mode() == "cool"
+
+    now[0] += climate_module.COMMANDED_MODE_TTL + 1
+    assert entity._effective_mode() == "heat"
+    assert entity._commanded_mode is None
+
+    entity._commanded_mode = ("heat", now[0])
+    coordinator._states[device.device_id] = _thermostat_state(mode="heat")
+    assert entity._effective_mode() == "heat"
+    assert entity._commanded_mode is None
